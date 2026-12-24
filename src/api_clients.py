@@ -5,12 +5,23 @@ import time
 import random
 from abc import ABC, abstractmethod
 from openai import OpenAI
-import google.generativeai as genai
+from google import genai
+from google.genai import types as genai_types
 import anthropic
 import requests
 from dotenv import load_dotenv
 
 load_dotenv()
+
+
+# Exact versions, never '-latest' style aliases: an alias can change model
+# without notice and shift report figures between two campaigns.
+PLATFORM_MODELS = {
+    'chatgpt': 'gpt-5.4-mini-2026-03-17',
+    'gemini': 'gemini-3.5-flash-lite',
+    'perplexity': 'sonar',
+    'claude': 'claude-sonnet-5',
+}
 
 
 # Error fragments meaning "this will never succeed": no credit, bad key, or a
@@ -40,7 +51,40 @@ FATAL_ERROR_PATTERNS = (
     # deploy that shipped before its API key env var was set.
     'could not resolve authentication method',
     'unauthorized',
+    # Model retired by the provider (OpenAI, then Gemini wording)
+    'model_not_found',
+    'is not found for api version',
 )
+
+# Plain wording for the errors worth explaining to whoever runs a campaign.
+# First match wins, so the specific causes come before the generic HTTP codes.
+ERROR_DESCRIPTIONS = (
+    (('insufficient_quota', 'credits are depleted', 'credit balance is too low'),
+     'no API credit left on this account'),
+    (('model_not_found', 'is not found for api version'),
+     'the configured AI model is no longer available'),
+    (('429', 'rate limit', 'rate_limit', 'resource_exhausted'),
+     'rate limit reached'),
+    (('api key', 'api_key', '401', '403', 'authentication', 'unauthorized', 'permission'),
+     'the API key is missing or was rejected'),
+    (('timed out', 'timeout', 'connection', 'getaddrinfo'), 'the provider could not be reached'),
+    (('500', '502', '503', '504', '529', 'overloaded'), 'the provider is temporarily unavailable'),
+    (('refused to answer',), 'the model declined to answer'),
+    (('empty or invalid response',), 'the provider returned an empty answer'),
+)
+
+
+def describe_error(message: str) -> str:
+    """Explain a provider error without exposing its raw text.
+
+    Raw errors can carry account IDs and partial API keys, so they go to the
+    server log only.
+    """
+    text = (message or '').lower()
+    for fragments, description in ERROR_DESCRIPTIONS:
+        if any(fragment in text for fragment in fragments):
+            return description
+    return 'unexpected provider error'
 
 
 def _is_fatal_error(message: str) -> bool:
@@ -107,7 +151,7 @@ class LLMClient(ABC):
 class ChatGPTClient(LLMClient):
     """OpenAI ChatGPT API client"""
     
-    def __init__(self, api_key: str = None, model: str = "gpt-4o"):
+    def __init__(self, api_key: str = None, model: str = PLATFORM_MODELS['chatgpt']):
         super().__init__()
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
         self.model = model
@@ -125,7 +169,7 @@ class ChatGPTClient(LLMClient):
                 instructions=system_prompt,
                 input=prompt,
                 temperature=0.6,
-                tools=[{"type": "web_search_preview"}]
+                tools=[{"type": "web_search"}]
             )
             return response.output_text
 
@@ -139,22 +183,31 @@ class ChatGPTClient(LLMClient):
 class GeminiClient(LLMClient):
     """Google Gemini API client"""
     
-    def __init__(self, api_key: str = None, model: str = "gemini-2.5-flash-lite"):
+    def __init__(self, api_key: str = None, model: str = PLATFORM_MODELS['gemini']):
         super().__init__()
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
         self.model = model
-        genai.configure(api_key=self.api_key)
-        self.client = genai.GenerativeModel(self.model)
+        # attempts=1 for the same reason as ChatGPT's max_retries=0
+        self.client = genai.Client(
+            api_key=self.api_key,
+            http_options=genai_types.HttpOptions(
+                timeout=120_000,  # milliseconds
+                retry_options=genai_types.HttpRetryOptions(attempts=1)
+            )
+        )
 
     def query(self, prompt: str, system_prompt: str) -> str:
         def call():
             # Combine system and user prompts
             full_prompt = f"{system_prompt}\n\nUser question: {prompt}"
 
-            response = self.client.generate_content(full_prompt)
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=full_prompt
+            )
 
             # Check if response has text
-            if hasattr(response, 'text') and response.text:
+            if response.text:
                 return response.text
 
             print(f"Gemini: No text in response", flush=True)
@@ -169,7 +222,7 @@ class GeminiClient(LLMClient):
 class PerplexityClient(LLMClient):
     """Perplexity API client"""
     
-    def __init__(self, api_key: str = None, model: str = "sonar"):
+    def __init__(self, api_key: str = None, model: str = PLATFORM_MODELS['perplexity']):
         super().__init__()
         self.api_key = api_key or os.getenv("PERPLEXITY_API_KEY")
         self.model = model
@@ -218,7 +271,7 @@ class PerplexityClient(LLMClient):
 class ClaudeClient(LLMClient):
     """Anthropic Claude API client"""
 
-    def __init__(self, api_key: str = None, model: str = "claude-sonnet-5"):
+    def __init__(self, api_key: str = None, model: str = PLATFORM_MODELS['claude']):
         super().__init__()
         # ANTHROPIC_API_KEY is the SDK's own standard name. CLAUDE_API_KEY is
         # accepted as a fallback so a deployment still holding the older name

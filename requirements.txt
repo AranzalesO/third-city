@@ -1,10 +1,18 @@
-openai==2.6.0
-google-generativeai==0.3.2
-anthropic==1.0.0
-requests==2.31.0
-openpyxl==3.1.2
-python-dotenv==1.0.0
-flask==3.0.0
-flask-cors==4.0.0
-gunicorn==21.2.0
-werkzeug==3.0.1
+openai==3.76.1
+google-genai==3.12.0
+anthropic==2.25.0
+requests==2.34.2
+openpyxl==3.1.5
+python-dotenv==1.2.4
+flask==3.1.3
+gunicorn==27.0.1
+werkzeug==3.1.9
+
+# Not imported directly: installed by the packages above. Minimums are the first
+# versions without known vulnerabilities, because Render reuses its build cache
+# and would otherwise keep an older copy.
+anyio>=4.14.2
+certifi>=2026.10.18
+cryptography>=50.0.0
+pyasn1>=0.6.5
+urllib3>=2.8.0

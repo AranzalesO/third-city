@@ -4,11 +4,13 @@ Report Generator - Creates Excel reports matching client template exactly
 """
 
 import os
+import re
 from datetime import datetime
 from typing import List, Dict, Any
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from config_manager import ConfigManager
+from api_clients import PLATFORM_MODELS
 
 
 class ReportGenerator:
@@ -42,7 +44,10 @@ class ReportGenerator:
 
         # DEBUG: Log each step of filename generation
         print(f"DEBUG FILENAME: self.campaign_name = '{self.campaign_name}'")
-        campaign_name_cleaned = self.campaign_name.replace(' ', '_')
+        # The name comes from a web form: a '/' in it would escape output_dir, or
+        # simply make the save fail after hours of analysis.
+        campaign_name_cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', self.campaign_name)
+        campaign_name_cleaned = campaign_name_cleaned.replace(' ', '_').strip('.')[:100] or 'report'
         print(f"DEBUG FILENAME: campaign_name_cleaned = '{campaign_name_cleaned}'")
         print(f"DEBUG FILENAME: timestamp = '{timestamp}'")
 
@@ -105,6 +110,7 @@ class ReportGenerator:
         for result in results:
             row_data = self._format_platform_row(result, keyword_categories)
             ws.append(row_data)
+            self._force_text(ws, ws.max_row)
         
         # Format columns
         self._format_columns(ws, len(keyword_categories))
@@ -229,7 +235,8 @@ class ReportGenerator:
         ]
         
         for platform in self.config.get_enabled_platforms():
-            info_data.append(["", f"✓ {platform.title()}"])
+            model = PLATFORM_MODELS.get(platform)
+            info_data.append(["", f"✓ {platform.title()}" + (f" ({model})" if model else "")])
         
         info_data.append(["", ""])
         info_data.append(["Competitors", ""])
@@ -237,12 +244,27 @@ class ReportGenerator:
         for competitor in self.config.get_competitors():
             info_data.append(["", competitor])
         
+        aliases = self.config.get_brand_aliases()
+        if aliases:
+            info_data.append(["", ""])
+            info_data.append(["Alternative names counted", ""])
+            for brand, names in aliases.items():
+                info_data.append(["", f"{brand}: {', '.join(names)}"])
+        
         for row in info_data:
             ws.append(row)
+            self._force_text(ws, ws.max_row)
         
         ws['A1'].font = Font(bold=True, size=14)
         ws.column_dimensions['A'].width = 30
         ws.column_dimensions['B'].width = 40
+    
+    @staticmethod
+    def _force_text(ws, row_num: int):
+        """Store text starting with '=' as text, so it can't run as a formula"""
+        for cell in ws[row_num]:
+            if cell.data_type == 'f':
+                cell.data_type = 's'
     
     def _style_header_row(self, ws, row_num: int):
         """Apply styling to header row"""

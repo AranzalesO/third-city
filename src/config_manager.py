@@ -59,8 +59,10 @@ class ConfigManager:
     
     def get_all_brands(self) -> List[str]:
         """Get list of all brands (target + competitors)"""
-        brands = [self.config['target_brand']] + self.config['competitors']
-        return list(set(brands))  # Remove duplicates
+        brands = {}
+        for brand in [self.config['target_brand']] + self.config['competitors']:
+            brands.setdefault(brand.lower(), brand)  # 'COS' and 'Cos' are one brand
+        return list(brands.values())
     
     def get_brand_aliases(self, brand: str = None) -> Dict[str, List[str]]:
         """Get brand aliases dictionary or for specific brand"""

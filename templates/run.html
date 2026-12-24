@@ -37,6 +37,9 @@
             <span class="preview-pill"><strong>{{ t('preview_campaign') }}</strong> {{ current_config.campaign_name }}</span>
             <span class="preview-pill"><strong>{{ t('preview_target_brand') }}</strong> {{ current_config.target_brand }}</span>
             <span class="preview-pill"><strong>{{ t('preview_queries') }}</strong> {{ current_config.query_count }}</span>
+            {% for brand, names in (current_config.aliases or {}).items() %}
+            <span class="preview-pill"><strong>{{ t('preview_aliases', brand=brand) }}</strong> {{ names | join(', ') }}</span>
+            {% endfor %}
         </div>
         <div class="preview-note">
             {{ t('preview_note_pre') }}<a href="{{ url_for('index') }}">{{ t('nav_configure') }}</a>{{ t('preview_note_post') }}
@@ -215,14 +218,17 @@ function updateStatus() {
             // Per-platform run counts, e.g. "ChatGPT 45/100 · Gemini 60/100"
             const platformEl = document.getElementById('platform-progress');
             const statuses = data.platform_status || {};
-            const parts = Object.keys(statuses).map(name => {
+            platformEl.replaceChildren(...Object.keys(statuses).map(name => {
                 const value = statuses[name];
-                if (value && typeof value === 'object' && 'completed' in value) {
-                    return `<span class="pp-item"><strong>${name}</strong> ${value.completed}/${value.total}</span>`;
-                }
-                return `<span class="pp-item"><strong>${name}</strong> ${value}</span>`;
-            });
-            platformEl.innerHTML = parts.join('');
+                const item = document.createElement('span');
+                item.className = 'pp-item';
+                const label = document.createElement('strong');
+                label.textContent = name;
+                item.append(label, ' ' + (value && typeof value === 'object' && 'completed' in value
+                    ? `${value.completed}/${value.total}`
+                    : value));
+                return item;
+            }));
 
             // Update ETA
             const etaEl = document.getElementById('eta');
@@ -232,7 +238,13 @@ function updateStatus() {
 
             // Update logs
             const logsDiv = document.getElementById('logs');
-            logsDiv.innerHTML = data.logs.map(log => `<div>${log}</div>`).join('');
+            // Log lines contain text typed by users (e.g. the campaign queries),
+            // so they must never be inserted as HTML.
+            logsDiv.replaceChildren(...data.logs.map(log => {
+                const line = document.createElement('div');
+                line.textContent = log;
+                return line;
+            }));
             logsDiv.scrollTop = logsDiv.scrollHeight;
 
             // Check if complete (naturally, or stopped early with partial results)
@@ -255,13 +267,8 @@ function updateStatus() {
                     document.getElementById('complete-body').textContent = I18N.complete_body;
                 }
 
-                // Extract filename from path (handle both / and \)
-                const filename = data.report_file.replace(/\\/g, '/').split('/').pop();
-                console.log('Full report path:', data.report_file);
-                console.log('Extracted filename:', filename);
-
                 // Add timestamp to prevent browser from serving cached file
-                const downloadUrl = '/download/' + filename + '?t=' + new Date().getTime();
+                const downloadUrl = '/download/' + encodeURIComponent(data.report_file) + '?t=' + new Date().getTime();
                 console.log('Setting download link to:', downloadUrl);
 
                 // Show complete panel with fresh download link

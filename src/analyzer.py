@@ -17,6 +17,24 @@ def _normalize_for_match(text: str) -> str:
     return text.strip()
 
 
+def _name_pattern(names: List[str]) -> 're.Pattern':
+    """Compile a whole-word matcher for a brand name and its aliases.
+
+    Plain substring search counted 'suggest' and 'struggle' as UGG, 'cost' as
+    COS and would count 'documents' as the alias 'Docs'. A trailing plural or
+    possessive ('UGGs', "Birkenstock's") still counts as a mention.
+    """
+    escaped = [re.escape(_normalize_for_match(n)) for n in names if n.strip()]
+    # Longest first so 'ugg boots' is preferred over 'ugg'
+    escaped.sort(key=len, reverse=True)
+    return re.compile(r"(?<!\w)(?:" + '|'.join(escaped) + r")(?:['\u2019]?s)?(?!\w)")
+
+
+# Shorter names than this only match a domain exactly: 'cos' is inside
+# 'costco.com' and 'ugg' is inside 'ruggedgear.com'.
+MIN_PARTIAL_DOMAIN_LENGTH = 6
+
+
 class BrandAnalyzer:
     """Analyzes LLM responses for brand mentions, sources, models, and key messages"""
 
@@ -26,44 +44,27 @@ class BrandAnalyzer:
         self.brand_aliases = config_manager.get_brand_aliases()
         self.keywords = config_manager.get_keywords()
         self.models = config_manager.get_models()
+        self.brand_patterns = {
+            brand: _name_pattern([brand] + self.brand_aliases.get(brand, []))
+            for brand in self.all_brands if brand.strip()
+        }
 
     def identify_query_brands(self, query: str) -> List[str]:
         """Identify which brands are explicitly mentioned in the query"""
         query_norm = _normalize_for_match(query)
-        mentioned_brands = []
-
-        for brand in self.all_brands:
-            # Check main brand name
-            if _normalize_for_match(brand) in query_norm:
-                mentioned_brands.append(brand)
-                continue
-
-            # Check aliases
-            aliases = self.brand_aliases.get(brand, [])
-            if any(_normalize_for_match(alias) in query_norm for alias in aliases):
-                mentioned_brands.append(brand)
-
-        return mentioned_brands
+        return [brand for brand, pattern in self.brand_patterns.items()
+                if pattern.search(query_norm)]
 
     def extract_brands_from_response(self, response: str) -> List[str]:
         """Extract mentioned brands from response text - PRESERVING ORDER"""
         response_norm = _normalize_for_match(response)
         brand_positions = []
 
-        for brand in self.all_brands:
-            # Find first occurrence of brand name
-            pos = response_norm.find(_normalize_for_match(brand))
-            if pos != -1:
-                brand_positions.append((pos, brand))
-                continue
-
-            # Check aliases
-            aliases = self.brand_aliases.get(brand, [])
-            for alias in aliases:
-                pos = response_norm.find(_normalize_for_match(alias))
-                if pos != -1:
-                    brand_positions.append((pos, brand))
-                    break
+        for brand, pattern in self.brand_patterns.items():
+            # First occurrence of the brand name or any of its aliases
+            match = pattern.search(response_norm)
+            if match:
+                brand_positions.append((match.start(), brand))
         
         # Sort by position (earliest first) and remove duplicates
         brand_positions.sort(key=lambda x: x[0])
@@ -83,28 +84,30 @@ class BrandAnalyzer:
         found_brands = []
         
         for domain in domains:
-            domain_lower = domain.lower()
+            # 'www.dr-martens.co.uk' -> ['www', 'drmartens', 'co', 'uk']
+            labels = domain.lower().replace('-', '').split('.')
             
             # Check each brand against the domain
             for brand in self.all_brands:
-                brand_lower = brand.lower().replace(' ', '').replace('-', '')
-                
-                # Check if brand name is in domain (e.g., gridserve in gridserve.com)
-                if brand_lower in domain_lower.replace('.', '').replace('-', ''):
-                    if brand not in found_brands:
-                        found_brands.append(brand)
+                if brand in found_brands:
                     continue
                 
-                # Check aliases
-                aliases = self.brand_aliases.get(brand, [])
-                for alias in aliases:
-                    alias_clean = alias.lower().replace(' ', '').replace('-', '')
-                    if alias_clean in domain_lower.replace('.', '').replace('-', ''):
-                        if brand not in found_brands:
-                            found_brands.append(brand)
-                        break
+                name = self._domain_form(brand)
+                # Short aliases are skipped: 'Docs' is not docs.google.com
+                partial = [n for n in [name] + [self._domain_form(a) for a in
+                                                self.brand_aliases.get(brand, [])]
+                           if len(n) >= MIN_PARTIAL_DOMAIN_LENGTH]
+                
+                # e.g., cos in cos.com, or gridserve in gridserve.com
+                if name in labels or any(n in label for n in partial for label in labels):
+                    found_brands.append(brand)
         
         return found_brands
+    
+    @staticmethod
+    def _domain_form(name: str) -> str:
+        """A brand name as it would be written in a domain"""
+        return re.sub(r'[\s.\-]', '', name.lower())
     
     def detect_implicit_brand_reference(self, query: str, response: str, 
                                        query_brands: List[str]) -> List[str]:

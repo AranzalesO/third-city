@@ -26,9 +26,23 @@
         </div>
 
         <div class="form-group">
+            <label for="target_aliases">{{ t('label_target_aliases') }} <small style="display:inline">{{ t('hint_comma_separated') }}</small></label>
+            <input type="text" id="target_aliases" name="target_aliases" value=""
+                placeholder="{{ t('placeholder_target_aliases') }}">
+            <small>{{ t('hint_target_aliases') }}</small>
+        </div>
+
+        <div class="form-group">
             <label for="competitors">{{ t('label_competitors') }} <small style="display:inline">{{ t('hint_comma_separated') }}</small></label>
             <textarea id="competitors" name="competitors" rows="3"
                 placeholder="{{ t('placeholder_competitors') }}"></textarea>
+        </div>
+
+        <div class="form-group">
+            <label for="competitor_aliases">{{ t('label_competitor_aliases') }} <small style="display:inline">{{ t('optional_label') }}</small></label>
+            <textarea id="competitor_aliases" name="competitor_aliases" rows="3"
+                placeholder="{{ t('placeholder_competitor_aliases') }}"></textarea>
+            <small>{{ t('hint_competitor_aliases') }}</small>
         </div>
     </div>
 

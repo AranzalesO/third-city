@@ -4,13 +4,14 @@ Flask Web Application - Brand Monitoring Tool
 """
 
 from flask import Flask, render_template, request, redirect, url_for, jsonify, send_file, flash, session
-from flask_cors import CORS
 import os
 import json
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime
+from urllib.parse import urlsplit
 from werkzeug.utils import secure_filename
 
 # Setup paths
@@ -22,6 +23,7 @@ sys.path.insert(0, SRC_DIR)
 from console_setup import configure_utf8_console
 configure_utf8_console()
 
+from api_clients import describe_error
 from config_manager import ConfigManager
 from query_processor import QueryProcessor
 from report_generator import ReportGenerator
@@ -32,7 +34,51 @@ app = Flask(__name__,
             template_folder=os.path.join(PROJECT_ROOT, 'templates'),
             static_folder=os.path.join(PROJECT_ROOT, 'static'))
 app.secret_key = os.environ.get('SECRET_KEY', secrets.token_hex(32))
-CORS(app)
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+
+
+@app.before_request
+def reject_cross_site_commands():
+    """Only this site's own pages may start, stop, configure or delete.
+
+    Not sending CORS headers stops other sites reading our responses, but a
+    browser still delivers their POSTs, which is enough to delete a report or
+    start a paid analysis. Browsers always label where a POST came from.
+    """
+    if request.method in ('GET', 'HEAD', 'OPTIONS'):
+        return None
+
+    fetch_site = request.headers.get('Sec-Fetch-Site')
+    origin = request.headers.get('Origin')
+    if fetch_site:
+        allowed = fetch_site in ('same-origin', 'none')
+    else:
+        # Older browsers. No Origin at all means it isn't a browser.
+        allowed = origin is None or urlsplit(origin).netloc == request.host
+
+    if not allowed:
+        print(f"[SECURITY] Blocked cross-site {request.method} {request.path} from {origin}", flush=True)
+        return jsonify({'error': 'Cross-site request blocked'}), 403
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Referrer-Policy'] = 'same-origin'
+    return response
+
+
+def log_error(context):
+    """Write the current exception to the server log and return a reference.
+
+    The browser only gets the reference: tracebacks expose file paths and
+    internals on a public URL.
+    """
+    reference = secrets.token_hex(4)
+    print(f"[ERROR {reference}] {context}\n{traceback.format_exc()}", flush=True)
+    return reference
+
 
 # Configuration - Use absolute paths.
 # DATA_DIR defaults to the project root (ephemeral on most hosts). In
@@ -80,13 +126,14 @@ UPLOAD_FOLDER = os.path.join(DATA_DIR, 'uploads')
 OUTPUT_FOLDER = os.path.join(DATA_DIR, 'output')
 CONFIG_FOLDER = os.path.join(DATA_DIR, 'config')
 ALLOWED_EXTENSIONS = {'txt'}
+MAX_RUNS_PER_QUERY = 100  # same limit as the slider in index.html
 
 # Single source of truth for platform keys. Adding a platform previously meant
 # remembering several separate places; anything missed silently drops that
 # platform from a campaign.
 SUPPORTED_PLATFORMS = ('chatgpt', 'gemini', 'perplexity', 'claude')
 
-# Which env var holds each platform's credentials, for the /health check.
+# Which env var holds each platform's credentials, for the startup log.
 PLATFORM_KEY_ENV = {
     'chatgpt': ('OPENAI_API_KEY',),
     'gemini': ('GEMINI_API_KEY',),
@@ -97,6 +144,12 @@ PLATFORM_KEY_ENV = {
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 os.makedirs(CONFIG_FOLDER, exist_ok=True)
+
+# Setup details belong here rather than on /health, which is public
+print(f"[STARTUP] Data dir: {DATA_DIR}", flush=True)
+print("[STARTUP] API keys set: " + ", ".join(
+    f"{name}={'yes' if any(os.getenv(var) for var in env_vars) else 'NO'}"
+    for name, env_vars in PLATFORM_KEY_ENV.items()), flush=True)
 
 
 def get_locale():
@@ -158,6 +211,44 @@ def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
 
+def split_names(text):
+    return [name.strip() for name in text.split(',') if name.strip()]
+
+
+def parse_brand_aliases(target_brand, target_names, competitors, competitor_lines):
+    """Build the brand_aliases config from the two form fields.
+
+    Competitor names come one brand per line, as 'UGG: Uggs, Ugg Boots'.
+    Returns (aliases, ignored), where ignored lists the lines that don't match
+    a listed competitor.
+    """
+    aliases = {}
+    ignored = []
+
+    def add(brand, names):
+        known = [brand] + aliases.get(brand, [])
+        for name in names:
+            if name.lower() not in [k.lower() for k in known]:
+                known.append(name)
+        if len(known) > 1:
+            aliases[brand] = known[1:]
+
+    add(target_brand, split_names(target_names))
+
+    by_name = {c.lower(): c for c in competitors}
+    for line in competitor_lines.splitlines():
+        if not line.strip():
+            continue
+        brand, separator, names = line.partition(':')
+        brand = by_name.get(brand.strip().lower())
+        if brand and separator:
+            add(brand, split_names(names))
+        else:
+            ignored.append(line.strip())
+
+    return aliases, ignored
+
+
 @app.route('/')
 def index():
     """Home page - Configuration form"""
@@ -197,6 +288,12 @@ def configure():
         # IMPORTANT: Remove target brand from competitors if present
         target_brand_lower = target_brand.lower()
         competitors = [c for c in competitors if c.lower() != target_brand_lower]
+        # 'COS' and 'Cos' would otherwise take two competitor columns
+        competitors = list({c.lower(): c for c in reversed(competitors)}.values())[::-1]
+        
+        brand_aliases, ignored_aliases = parse_brand_aliases(
+            target_brand, request.form.get('target_aliases', ''),
+            competitors, request.form.get('competitor_aliases', ''))
         
         # Get models
         models_input = request.form.get('models', '').split(',')
@@ -226,6 +323,7 @@ def configure():
             keywords[cat4_name] = cat4_kw
         
         runs_per_query = int(request.form.get('runs_per_query', 15))
+        runs_per_query = max(1, min(runs_per_query, MAX_RUNS_PER_QUERY))
         
         # Get platform selections
         selected_platforms = request.form.getlist('platforms')
@@ -268,7 +366,7 @@ def configure():
             'campaign_name': campaign_name,
             'target_brand': target_brand,
             'competitors': competitors,
-            'brand_aliases': {},
+            'brand_aliases': brand_aliases,
             'models': models,
             'keywords': keywords,  # Now with custom category names
             'queries': queries,
@@ -338,10 +436,13 @@ def configure():
         success_msg = t('flash_config_saved', n=len(queries), p=sum(platforms.values()))
         print(f"[CONFIG SAVE] {success_msg}")
         flash(success_msg, 'success')
+        if ignored_aliases:
+            flash(t('flash_aliases_ignored', lines='; '.join(ignored_aliases)), 'error')
         return redirect(url_for('run'))
 
-    except Exception as e:
-        flash(get_translator(get_locale())('flash_error_saving', e=str(e)), 'error')
+    except Exception:
+        reference = log_error('Saving configuration')
+        flash(get_translator(get_locale())('flash_error_saving', ref=reference), 'error')
         return redirect(url_for('index'))
     
 
@@ -369,10 +470,11 @@ def run():
             current_config = {
                 'campaign_name': raw_config.get('campaign_name', 'N/A'),
                 'target_brand': raw_config.get('target_brand', 'N/A'),
-                'query_count': len(raw_config.get('queries', []))
+                'query_count': len(raw_config.get('queries', [])),
+                'aliases': raw_config.get('brand_aliases', {})
             }
     except Exception as e:
-        current_config = {'error': str(e)}
+        print(f"[RUN PAGE] Could not read config: {e}")
 
     # A checkpoint on disk means a previous run was interrupted (server
     # restart, redeploy, crash) before finishing. analysis_state itself
@@ -493,7 +595,8 @@ def run_analysis_background(resume=False):
                     f"↻ Resuming interrupted run - {resumed_completed_queries} queries already completed"
                 )
             except Exception as e:
-                analysis_state['logs'].append(f"⚠️ Could not read checkpoint, starting fresh instead: {e}")
+                print(f"[RESUME] Could not read checkpoint: {e}", flush=True)
+                analysis_state['logs'].append("⚠️ Could not read checkpoint, starting fresh instead")
         elif os.path.exists(checkpoint_file):
             os.remove(checkpoint_file)
             analysis_state['logs'].append("Cleared old checkpoint - starting fresh analysis")
@@ -505,10 +608,10 @@ def run_analysis_background(resume=False):
         if os.path.exists(config_file):
             file_mtime = os.path.getmtime(config_file)
             file_age_seconds = time.time() - file_mtime
-            analysis_state['logs'].append(f"✓ Config file exists: {config_file}")
+            analysis_state['logs'].append("✓ Config file exists")
             analysis_state['logs'].append(f"✓ File last modified: {file_age_seconds:.1f} seconds ago")
         else:
-            analysis_state['logs'].append(f"❌ ERROR: Config file not found: {config_file}")
+            analysis_state['logs'].append("❌ ERROR: Config file not found")
 
         # DEBUG: Read raw JSON file to verify what's on disk
         analysis_state['logs'].append(f"📖 Reading config from disk...")
@@ -571,7 +674,7 @@ def run_analysis_background(resume=False):
             # Surface real API errors (quota, auth, etc.) in the UI instead of only server console
             if platform_errors:
                 for platform_name, errors in platform_errors.items():
-                    for err in errors:
+                    for err in map(describe_error, errors):
                         dedupe_key = f"{platform_name}:{err}"
                         if dedupe_key not in logged_platform_errors:
                             logged_platform_errors.add(dedupe_key)
@@ -648,28 +751,29 @@ def run_analysis_background(resume=False):
             file_size = os.path.getsize(report_file) / 1024  # KB
             analysis_state['logs'].append(f"Report created: {os.path.basename(report_file)} ({file_size:.1f} KB)")
         else:
-            analysis_state['logs'].append(f"⚠️ Warning: Report file not found at {report_file}")
+            analysis_state['logs'].append("⚠️ Warning: Report file not found")
 
-        analysis_state['report_file'] = report_file
+        # Name only: /status is public and doesn't need the server path
+        report_name = os.path.basename(report_file)
+        analysis_state['report_file'] = report_name
         if was_stopped:
             analysis_state['stopped'] = True
             analysis_state['logs'].append(
-                f"⏹️ Stopped by user - partial report generated with the queries completed so far: {report_file}"
+                f"⏹️ Stopped by user - partial report generated with the queries completed so far: {report_name}"
             )
             analysis_state['logs'].append(
                 "   The remaining queries were saved -- come back to this page to Resume."
             )
         else:
-            analysis_state['logs'].append(f"✅ Complete! Report: {report_file}")
+            analysis_state['logs'].append(f"✅ Complete! Report: {report_name}")
         analysis_state['last_update'] = time.time()
         analysis_state['running'] = False
 
-    except Exception as e:
-        import traceback
-        error_detail = traceback.format_exc()
-        analysis_state['error'] = str(e)
-        analysis_state['logs'].append(f"❌ Error: {str(e)}")
-        analysis_state['logs'].append(f"Details: {error_detail[:500]}")  # First 500 chars
+    except Exception:
+        reference = log_error('Running analysis')
+        message = f"The analysis stopped because of an internal error (reference {reference})"
+        analysis_state['error'] = message
+        analysis_state['logs'].append(f"❌ {message}")
         analysis_state['last_update'] = time.time()
         analysis_state['running'] = False
 
@@ -680,32 +784,17 @@ def health():
 
     Two services quietly running different commits, one of them on ephemeral
     storage, is what cost a 3-hour campaign its report. This makes that
-    visible from outside with a single request, instead of having to infer it
-    from which checkboxes appear on a page.
+    visible from outside with a single request.
 
-    Reports only whether each API key is PRESENT -- never any key value.
+    Public, so it stays minimal. Paths and API key status are in the startup
+    log instead.
     """
     persistent = os.path.abspath(DATA_DIR) != os.path.abspath(PROJECT_ROOT)
-
-    try:
-        reports_on_disk = len([f for f in os.listdir(OUTPUT_FOLDER)
-                               if f.endswith('.xlsx')])
-    except OSError:
-        reports_on_disk = None
 
     return jsonify({
         # Render exposes the deployed SHA; 'unknown' means running elsewhere.
         'commit': os.environ.get('RENDER_GIT_COMMIT', 'unknown')[:8],
         'storage': 'persistent' if persistent else 'EPHEMERAL',
-        'data_dir': DATA_DIR,
-        'data_dir_env_set': bool(os.environ.get('DATA_DIR')),
-        'reports_on_disk': reports_on_disk,
-        'platforms_supported': list(SUPPORTED_PLATFORMS),
-        'api_keys_present': {
-            name: any(os.getenv(var) for var in env_vars)
-            for name, env_vars in PLATFORM_KEY_ENV.items()
-        },
-        'analysis_running': analysis_state.get('running', False),
     })
 
 
@@ -756,6 +845,8 @@ def _safe_output_path(filename):
     accented names like 'Vélez_...' -> 'Vlez_...', breaking downloads)."""
     # Strip any directory components to block traversal (e.g. ../../etc)
     name = os.path.basename(filename)
+    if not name.endswith('.xlsx'):
+        return None  # checkpoint.json lives here too
     filepath = os.path.normpath(os.path.join(OUTPUT_FOLDER, name))
 
     # Ensure the resolved path is still inside OUTPUT_FOLDER
@@ -818,4 +909,5 @@ if __name__ == '__main__':
         print("  📍 Open your browser to: http://localhost:5000")
         print("\n" + "="*60 + "\n")
         
-        app.run(debug=True, port=5000, host='0.0.0.0')
+        # Local only: the debugger lets anyone who can reach it run code
+        app.run(debug=True, port=5000, host='127.0.0.1')
